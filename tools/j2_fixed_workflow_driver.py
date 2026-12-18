@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 import fcntl
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 
@@ -36,6 +37,8 @@ def scope_fingerprint(state):
     return storage.json_digest({
         'workspace_id': state['workspace_id'], 'version': state['version'],
         'audit_sha256': state['audit_sha256'], 'runner_commit': state['runner_commit'],
+        'baseline_id': state.get('baseline_id', preflight.BASELINE_ID),
+        'model': state.get('model'), 'contract_sha256': state.get('contract_sha256'),
         'full_scope': state['full_scope'],
         'cases': [{k: row[k] for k in ('case_id', 'workflow_id', 'automation_id',
                   'historical_workflow_version_id', 'case_sha256', 'scoring_policy',
@@ -61,9 +64,15 @@ def freeze(audit_path, state_path, selected=None):
     raw = audit_path.read_bytes()
     audit = json.loads(raw)
     live = audit.get('live') or {}
+    baseline_id = audit.get('baseline_id')
+    runner_commit = audit.get('runner_commit_checked_for_case_files')
+    model, contract = audit.get('model'), audit.get('contract_sha256')
     if (audit.get('endpoint') != preflight.ENDPOINT or not preflight.is_uuid(audit.get('workspace_id'))
-            or audit.get('baseline_id') != preflight.BASELINE_ID or audit.get('case_count') != preflight.CASE_COUNT
-            or audit.get('runner_commit_checked_for_case_files') != preflight.RUNNER
+            or not re.fullmatch(r'[a-z0-9][a-z0-9-]{2,127}', baseline_id or '')
+            or audit.get('case_count') != preflight.CASE_COUNT
+            or not re.fullmatch(r'[a-f0-9]{40}', runner_commit or '')
+            or (model is not None and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', model))
+            or (contract is not None and not re.fullmatch(r'[a-f0-9]{64}', contract))
             or live.get('status') != 'ready_for_small_batch' or live.get('ready') != preflight.CASE_COUNT
             or not live.get('version_before') or live.get('version_before') != live.get('version_after')):
         raise ValueError('approved_live_inventory_missing')
@@ -84,8 +93,8 @@ def freeze(audit_path, state_path, selected=None):
         cases.append({**approved, 'state': 'not_run', 'attempts': 0})
     state = {'schema_version': 1, 'created_at': utc_now(), 'audit_sha256': preflight.sha(raw),
              'workspace_id': audit['workspace_id'], 'version': live['version_after'],
-             'runner_commit': audit['runner_commit_checked_for_case_files'],
-             'full_scope': len(order) == preflight.CASE_COUNT, 'cases': cases}
+             'baseline_id': baseline_id, 'model': model, 'contract_sha256': contract,
+             'runner_commit': runner_commit, 'full_scope': len(order) == preflight.CASE_COUNT, 'cases': cases}
     state['ordered_scope_sha256'] = scope_fingerprint(state)
     storage.write_json(state_path, state, exclusive=True)
     return state
@@ -93,7 +102,11 @@ def freeze(audit_path, state_path, selected=None):
 
 def validate_scope(state):
     rows = preflight.by_case(state['cases'])
-    if (state.get('schema_version') != 1 or state.get('runner_commit') != preflight.RUNNER
+    if (state.get('schema_version') != 1
+            or not re.fullmatch(r'[a-z0-9][a-z0-9-]{2,127}', state.get('baseline_id', preflight.BASELINE_ID))
+            or not re.fullmatch(r'[a-f0-9]{40}', state.get('runner_commit') or '')
+            or (state.get('model') is not None and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', state['model']))
+            or (state.get('contract_sha256') is not None and not re.fullmatch(r'[a-f0-9]{64}', state['contract_sha256']))
             or len(rows) != len(state['cases']) or not rows
             or (state.get('full_scope') and len(rows) != preflight.CASE_COUNT)
             or not preflight.is_uuid(state.get('workspace_id'))):
@@ -107,6 +120,8 @@ def summary(state):
     for row in state['cases']:
         counts[row['state']] = counts.get(row['state'], 0) + 1
     return {'version': state['version'], 'case_count': len(state['cases']), 'counts': counts,
+            'baseline_id': state.get('baseline_id', preflight.BASELINE_ID), 'model': state.get('model'),
+            'contract_sha256': state.get('contract_sha256'),
             'execution_complete': counts.get('result_read_back') == len(state['cases']),
             'quality_complete': False, 'scope_sha256': state['ordered_scope_sha256']}
 
@@ -176,7 +191,7 @@ def step(state_path, *, case_id=None, allow_dispatch=False, get_version=prefligh
                 return {'event': 'dispatch_not_requested', 'case_id': cid}
             if get_version() != state['version']:
                 return {'event': 'service_version_drift', 'case_id': cid}
-            published = preflight.inspect(workspace, case, read)
+            published = preflight.inspect(workspace, case, read, expected_model=state.get('model'))
             if published.get('state') != 'ready' or published.get('published_version_id') != expected_version:
                 return {'event': 'pre_dispatch_resource_not_ready', 'case_id': cid, 'reason': published['state']}
             case.update(state='submitting', attempts=1, submitted_intent_at=utc_now())

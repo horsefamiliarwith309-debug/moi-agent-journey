@@ -44,14 +44,25 @@ def by_case(rows):
     return result
 
 
-def plan(baseline, template, inventory, repo):
+def plan(baseline, template, inventory, repo, *, baseline_id=BASELINE_ID, runner_commit=RUNNER, model=None):
     defp = baseline / 'baseline-manifest.json'
     manifest, request, historical = map(read_json, (defp, template, inventory))
-    if (manifest.get('baseline_id') != BASELINE_ID or manifest.get('environment') != 'production'
+    if (not re.fullmatch(r'[a-z0-9][a-z0-9-]{2,127}', baseline_id)
+            or not re.fullmatch(r'[a-f0-9]{40}', runner_commit)
+            or (model is not None and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', model))):
+        raise ValueError('invalid_baseline_selector')
+    if (manifest.get('baseline_id') != baseline_id or manifest.get('environment') != 'production'
             or not is_uuid(manifest.get('workspace_id')) or request.get('environment') != 'production'
             or request.get('action') != 'suite_start' or historical.get('environment') != 'production'
             or historical.get('workspace_id') != manifest['workspace_id']):
         raise ValueError('invalid_baseline_identity')
+    if model is not None:
+        contract = manifest.get('contract_sha256')
+        if (any(item.get('model') != model for item in (manifest, request, historical))
+                or not re.fullmatch(r'[a-f0-9]{64}', contract or '')
+                or request.get('contract_sha256') != contract or historical.get('contract_sha256') != contract
+                or request.get('baseline_id') != baseline_id or historical.get('baseline_id') != baseline_id):
+            raise ValueError('model_or_contract_identity_mismatch')
     baseline_cases, resources = by_case(manifest['cases']), by_case(historical['cases'])
     order = request['cases']
     if len(order) != CASE_COUNT or len(set(order)) != CASE_COUNT or set(order) != set(baseline_cases) or set(order) != set(resources):
@@ -61,7 +72,7 @@ def plan(baseline, template, inventory, repo):
         row, resource = baseline_cases[case], resources[case]
         workflow = row['workflow_id']
         relative = 'cases/journey-2/' + case + '/case.json'
-        frozen = subprocess.check_output(['git', 'show', RUNNER + ':' + relative], cwd=repo)
+        frozen = subprocess.check_output(['git', 'show', runner_commit + ':' + relative], cwd=repo)
         local = (repo / relative).read_bytes()
         if (not is_uuid(workflow) or resource.get('expected_workflow_id') != workflow or
                 not resource.get('automation_id') or not is_uuid(resource.get('published_version_id')) or
@@ -83,8 +94,9 @@ def plan(baseline, template, inventory, repo):
                      'domain': domain, 'exclusive': exclusive})
     if len({r['workflow_id'] for r in rows}) != CASE_COUNT or len({r['automation_id'] for r in rows}) != CASE_COUNT:
         raise ValueError('duplicate_workflow_or_automation')
-    return {'baseline_id': BASELINE_ID, 'workspace_id': manifest['workspace_id'], 'endpoint': ENDPOINT,
-            'runner_commit_checked_for_case_files': RUNNER, 'case_count': len(rows), 'excluded': ['J2-126'],
+    return {'baseline_id': baseline_id, 'workspace_id': manifest['workspace_id'], 'endpoint': ENDPOINT,
+            'runner_commit_checked_for_case_files': runner_commit, 'case_count': len(rows), 'excluded': ['J2-126'],
+            'model': manifest.get('model'), 'contract_sha256': manifest.get('contract_sha256'),
             'historical_inventory_checked_at': historical.get('checked_at'),
             'historical_quality_comparison_eligible': manifest['quality_comparison_eligible'],
             'input_sha256': {'baseline': sha(defp.read_bytes()), 'request': sha(template.read_bytes()),
@@ -131,7 +143,7 @@ def read_cli(workspace, *args):
     return 'invalid_read_response', None
 
 
-def inspect(workspace, row, read=read_cli):
+def inspect(workspace, row, read=read_cli, expected_model=None):
     automation_id, workflow_id = row['automation_id'], row['workflow_id']
     status, published = read(workspace, 'workflow', 'latest-published-version', '--workflow-id', workflow_id)
     if status != 'read_ok':
@@ -148,13 +160,16 @@ def inspect(workspace, row, read=read_cli):
     automation = raw.get('Value', raw)
     if not isinstance(automation, dict) or automation.get('id') != automation_id or automation.get('status') != 'active':
         return {'case_id': row['case_id'], 'state': 'automation_not_active_or_mismatched'}
+    if expected_model is not None and automation.get('model') != expected_model:
+        return {'case_id': row['case_id'], 'state': 'automation_model_mismatch'}
     return {'case_id': row['case_id'], 'state': 'ready', 'published_version_id': published['id']}
 
 
 def audit_live(data, read=read_cli, get_version=version):
     cases, workspace = data['cases'], data['workspace_id']
     before = get_version()
-    first = inspect(workspace, cases[0], read)
+    expected_model = data.get('model')
+    first = inspect(workspace, cases[0], read, expected_model=expected_model)
     if first['state'] != 'ready':
         return {'status': 'blocked_on_first_read', 'version_before': before, 'ready': 0, 'checked': 1,
                 'not_run': len(cases) - 1, 'rows': [first]}
@@ -163,7 +178,8 @@ def audit_live(data, read=read_cli, get_version=version):
     # an already-queued inventory must not make a hundred unauthorized calls.
     with ThreadPoolExecutor(max_workers=3) as pool:
         for offset in range(1, len(cases), 3):
-            wave = list(pool.map(lambda row: inspect(workspace, row, read), cases[offset:offset + 3]))
+            wave = list(pool.map(lambda row: inspect(workspace, row, read, expected_model=expected_model),
+                                 cases[offset:offset + 3]))
             rows.extend(wave)
             if any(row['state'] == 'authentication_required' for row in wave):
                 return {'status': 'blocked_during_inventory_authentication', 'version_before': before,
@@ -202,9 +218,13 @@ def main():
     parser.add_argument('--repo', type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--live', action='store_true')
+    parser.add_argument('--baseline-id', default=BASELINE_ID)
+    parser.add_argument('--runner-commit', default=RUNNER)
+    parser.add_argument('--model')
     args = parser.parse_args()
     base = args.baseline_dir
-    data = plan(base, base / 'next-batch-request-template.json', base / 'live/baseline-live-inventory.json', args.repo)
+    data = plan(base, base / 'next-batch-request-template.json', base / 'live/baseline-live-inventory.json', args.repo,
+                baseline_id=args.baseline_id, runner_commit=args.runner_commit, model=args.model)
     data['checked_at'] = datetime.now(timezone.utc).isoformat()
     if args.live:
         try:

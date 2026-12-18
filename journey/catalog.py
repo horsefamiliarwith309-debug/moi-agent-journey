@@ -89,7 +89,10 @@ def load_case(case_id):
     evaluation_timeout = case.get('evaluation_timeout_seconds')
     if evaluation_timeout is not None and (type(evaluation_timeout) is not int or evaluation_timeout <= 0):
         raise ValueError('invalid_evaluation_timeout:' + case_id)
-    case["model"] = config["model"]
+    model = os.environ.get("MOI_MODEL", config["model"])
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", model):
+        raise ValueError("invalid_model_override:" + case_id)
+    case["model"] = model
     return case
 
 

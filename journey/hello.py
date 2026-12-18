@@ -36,7 +36,8 @@ def discover_workspace(client, workspace_name):
 
 
 def discover(client, workspace_name):
-    root = discover_workspace(client, workspace_name)
+    target = os.environ.get('MOI_TARGET_WORKSPACE_NAME', workspace_name)
+    root = discover_workspace(client, target)
     agents = []
     for _ in range(100):
         page = client.product("GET", root + "/agents?" + urllib.parse.urlencode({
